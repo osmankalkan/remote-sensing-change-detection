@@ -22,13 +22,14 @@ Usage:
     python scripts/prepare_kaggle_levir.py --dst data/processed --verify_only
 """
 import os
+import re
 import sys
 import random
 import shutil
 import argparse
 import urllib.request
 import zipfile
-from collections import deque
+from collections import defaultdict, deque
 import cv2
 import numpy as np
 
@@ -112,8 +113,18 @@ def _transfer(src_file, dst_file, copy):
         shutil.move(src_file, dst_file)
 
 
-def _slice_or_transfer(a_path, b_path, lbl_path, dst_root, split, name, copy, patch_size=256):
-    """If image is 256x256, moves/copies directly. If >256x256 (e.g. 1024x1024), slices into patches."""
+def _slice_or_transfer(
+    a_path,
+    b_path,
+    lbl_path,
+    dst_root,
+    split,
+    name,
+    copy,
+    patch_size=256,
+    keep_full_res=False,
+):
+    """If image is <=patch_size or keep_full_res is True, moves/copies directly. Otherwise slices into patches."""
     out_a = os.path.join(dst_root, split, "A")
     out_b = os.path.join(dst_root, split, "B")
     out_lbl = os.path.join(dst_root, split, "label")
@@ -123,7 +134,7 @@ def _slice_or_transfer(a_path, b_path, lbl_path, dst_root, split, name, copy, pa
         return 0
     h, w = img_a.shape[:2]
 
-    if h <= patch_size and w <= patch_size:
+    if keep_full_res or (h <= patch_size and w <= patch_size):
         _transfer(a_path, os.path.join(out_a, name), copy)
         _transfer(b_path, os.path.join(out_b, name), copy)
         if lbl_path and os.path.isfile(lbl_path):
@@ -152,7 +163,7 @@ def _slice_or_transfer(a_path, b_path, lbl_path, dst_root, split, name, copy, pa
     return count
 
 
-def _place(names, src_dirs, dst_root, split, copy, patch_size=256):
+def _place(names, src_dirs, dst_root, split, copy, patch_size=256, keep_full_res=False):
     """Move/copy every name in `names` from src_dirs[A|B|label] into dst_root/split/{A,B,label}."""
     for sub in ("A", "B", "label"):
         os.makedirs(os.path.join(dst_root, split, sub), exist_ok=True)
@@ -171,7 +182,10 @@ def _place(names, src_dirs, dst_root, split, copy, patch_size=256):
                 lbl_candidate = os.path.join(src_dirs["label"], alt[0]) if alt else None
             if lbl_candidate and os.path.isfile(lbl_candidate):
                 lbl = lbl_candidate
-        placed += _slice_or_transfer(a, b, lbl, dst_root, split, name, copy, patch_size=patch_size)
+        placed += _slice_or_transfer(
+            a, b, lbl, dst_root, split, name, copy,
+            patch_size=patch_size, keep_full_res=keep_full_res,
+        )
     return placed
 
 
@@ -203,7 +217,62 @@ def _read_split_lists(pool_dir):
     return None
 
 
-def organize(src, dst, val_ratio=0.1, test_ratio=0.1, seed=42, copy=False, patch_size=256):
+def _scene_id(filename: str) -> str:
+    """Strip trailing patch suffix (_p00, _01, etc.) so patches of the same scene stay grouped."""
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    return re.sub(r"(?:_p\d+|_\d+)$", "", stem)
+
+
+def split_names_by_scene(names: list[str], val_ratio: float, test_ratio: float, rng: random.Random, three_way: bool = False):
+    """Splits filenames grouped by parent scene ID to prevent spatial data leakage."""
+    groups = defaultdict(list)
+    for n in names:
+        groups[_scene_id(n)].append(n)
+
+    scene_ids = sorted(groups.keys())
+    rng.shuffle(scene_ids)
+
+    if not three_way:
+        if len(scene_ids) >= 2:
+            n_val = max(1, min(len(scene_ids) - 1, int(len(scene_ids) * val_ratio)))
+            val_scenes = scene_ids[:n_val]
+            train_scenes = scene_ids[n_val:]
+            val_names = sorted(n for s in val_scenes for n in groups[s])
+            train_names = sorted(n for s in train_scenes for n in groups[s])
+            return val_names, train_names
+        # Fallback when only 1 scene group exists
+        shuffled = names[:]
+        rng.shuffle(shuffled)
+        n_val = max(1, int(len(shuffled) * val_ratio))
+        return sorted(shuffled[:n_val]), sorted(shuffled[n_val:])
+
+    if len(scene_ids) >= 3:
+        n_test = max(1, int(len(scene_ids) * test_ratio))
+        n_val = max(1, int(len(scene_ids) * val_ratio))
+        while n_test + n_val >= len(scene_ids):
+            if n_test >= n_val and n_test > 1:
+                n_test -= 1
+            elif n_val > 1:
+                n_val -= 1
+            else:
+                break
+        test_scenes = scene_ids[:n_test]
+        val_scenes = scene_ids[n_test : n_test + n_val]
+        train_scenes = scene_ids[n_test + n_val :]
+        return (
+            sorted(n for s in test_scenes for n in groups[s]),
+            sorted(n for s in val_scenes for n in groups[s]),
+            sorted(n for s in train_scenes for n in groups[s]),
+        )
+
+    shuffled = names[:]
+    rng.shuffle(shuffled)
+    n = len(shuffled)
+    n_test, n_val = int(n * test_ratio), int(n * val_ratio)
+    return sorted(shuffled[:n_test]), sorted(shuffled[n_test : n_test + n_val]), sorted(shuffled[n_test + n_val :])
+
+
+def organize(src, dst, val_ratio=0.1, test_ratio=0.1, seed=42, copy=False, patch_size=256, keep_train_full_res=False):
     kind, info = detect_layout(src)
     if kind is None:
         raise RuntimeError(
@@ -223,15 +292,14 @@ def organize(src, dst, val_ratio=0.1, test_ratio=0.1, seed=42, copy=False, patch
 
         if "val" not in split_names:
             names, dirs = split_names["train"]
-            names = names[:]
-            rng.shuffle(names)
-            n_val = max(1, int(len(names) * val_ratio))
-            print(f"[Layout] No 'val' split found -> moving {n_val} random train samples to val.")
-            _place(sorted(names[:n_val]), dirs, dst, "val", copy, patch_size=patch_size)
-            split_names["train"] = (sorted(names[n_val:]), dirs)
+            val_names, train_names = split_names_by_scene(names, val_ratio, test_ratio, rng, three_way=False)
+            print(f"[Layout] No 'val' split found -> moving {len(val_names)} scene-grouped train samples to val.")
+            _place(val_names, dirs, dst, "val", copy, patch_size=patch_size, keep_full_res=False)
+            split_names["train"] = (train_names, dirs)
 
         for split, (names, dirs) in split_names.items():
-            n = _place(names, dirs, dst, split, copy, patch_size=patch_size)
+            full_res = keep_train_full_res and split == "train"
+            n = _place(names, dirs, dst, split, copy, patch_size=patch_size, keep_full_res=full_res)
             print(f"[Organize] {split}: {n} patches/samples placed")
     else:
         dirs = _sub_dirs_of(info)
@@ -240,23 +308,20 @@ def organize(src, dst, val_ratio=0.1, test_ratio=0.1, seed=42, copy=False, patch
         if lists:
             print(f"[Layout] Using split lists: { {k: len(v) for k, v in lists.items()} }")
             if "val" not in lists:
-                train = lists["train"][:]
-                rng.shuffle(train)
-                n_val = max(1, int(len(train) * val_ratio))
-                lists["val"], lists["train"] = sorted(train[:n_val]), sorted(train[n_val:])
+                val_names, train_names = split_names_by_scene(lists["train"], val_ratio, test_ratio, rng, three_way=False)
+                lists["val"], lists["train"] = val_names, train_names
         else:
             names = _images(dirs["A"])
-            rng.shuffle(names)
-            n = len(names)
-            n_test, n_val = int(n * test_ratio), int(n * val_ratio)
+            test_names, val_names, train_names = split_names_by_scene(names, val_ratio, test_ratio, rng, three_way=True)
             lists = {
-                "test": sorted(names[:n_test]),
-                "val": sorted(names[n_test:n_test + n_val]),
-                "train": sorted(names[n_test + n_val:]),
+                "test": test_names,
+                "val": val_names,
+                "train": train_names,
             }
-            print(f"[Layout] No split lists -> random split {len(lists['train'])}/{len(lists['val'])}/{len(lists['test'])}")
+            print(f"[Layout] No split lists -> scene-grouped split {len(lists['train'])}/{len(lists['val'])}/{len(lists['test'])}")
         for split, names in lists.items():
-            n = _place(names, dirs, dst, split, copy, patch_size=patch_size)
+            full_res = keep_train_full_res and split == "train"
+            n = _place(names, dirs, dst, split, copy, patch_size=patch_size, keep_full_res=full_res)
             print(f"[Organize] {split}: {n} patches/samples placed")
 
 
@@ -320,6 +385,7 @@ def main():
     parser.add_argument("--dst", type=str, default="data/processed", help="Target processed directory")
     parser.add_argument("--download_hf", action="store_true", help="Download directly from Hugging Face (no token required)")
     parser.add_argument("--patch_size", type=int, default=256, help="Target patch size (default 256)")
+    parser.add_argument("--keep_train_full_res", action="store_true", help="Keep train images at full resolution for online_crop")
     parser.add_argument("--val_ratio", type=float, default=0.1)
     parser.add_argument("--test_ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
@@ -337,7 +403,10 @@ def main():
         if not src or not os.path.isdir(src):
             print(f"[Error] Source directory not found: {src}")
             sys.exit(1)
-        organize(src, args.dst, args.val_ratio, args.test_ratio, args.seed, args.copy, patch_size=args.patch_size)
+        organize(
+            src, args.dst, args.val_ratio, args.test_ratio, args.seed, args.copy,
+            patch_size=args.patch_size, keep_train_full_res=args.keep_train_full_res,
+        )
 
     if not verify(args.dst):
         print("[Error] train/val splits are empty - dataset is NOT ready for training.")
