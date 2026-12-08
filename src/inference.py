@@ -49,6 +49,8 @@ def load_model_from_checkpoint(
     m_cfg.setdefault("classes", 1)
     m_cfg["encoder_weights"] = None  # Never download ImageNet weights during inference
 
+    state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+
     resolved_type = str(m_cfg["type"]).lower()
     is_early_fusion = "baseline" in resolved_type or "early" in resolved_type
     if is_early_fusion:
@@ -59,14 +61,21 @@ def load_model_from_checkpoint(
             classes=int(m_cfg.get("classes", 1)),
         )
     else:
+        if "fuse_input_rgb" in m_cfg:
+            fuse_input_rgb = bool(m_cfg["fuse_input_rgb"])
+        else:
+            # Legacy 6-stage Siamese checkpoints fused Stage-0 RGB, producing fusion_blocks.5.*
+            fuse_input_rgb = any(k.startswith("fusion_blocks.5.") for k in state_dict.keys())
+            m_cfg["fuse_input_rgb"] = fuse_input_rgb
+
         model = SiameseUNet(
             encoder_name=m_cfg["encoder_name"],
             encoder_weights=None,
             classes=int(m_cfg.get("classes", 1)),
             use_attention=bool(m_cfg.get("use_attention", True)),
+            fuse_input_rgb=fuse_input_rgb,
         )
 
-    state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
     model.load_state_dict(state_dict)
     model.to(device)
     model.eval()

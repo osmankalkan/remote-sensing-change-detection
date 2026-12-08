@@ -52,12 +52,17 @@ model:
   encoder_weights: "imagenet"
   in_channels: 6                 # T1 (3ch) + T2 (3ch) concatenated
   classes: 1                     # Binary change mask (0 or 1)
+  use_attention: true            # SiameseUNet CBAM toggle
+  fuse_input_rgb: false          # Skip raw Stage-0 RGB fusion in SiameseUNet to reduce domain shift
 
 training:
   batch_size: 8
   epochs: 30
   lr: 0.0003
   weight_decay: 0.0001
+  warmup_epochs: 2
+  grad_clip_norm: 1.0
+  early_stopping_patience: 10
   loss: "bce_dice"               # Options: bce, dice, focal, bce_dice, focal_dice
   bce_weight: 0.5
   dice_weight: 0.5
