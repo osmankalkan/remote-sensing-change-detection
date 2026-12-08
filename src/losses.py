@@ -59,20 +59,39 @@ class FocalLoss(nn.Module):
 
 class CompoundLoss(nn.Module):
     """
-    Composite loss combining BCE/Focal and Dice Loss.
+    Configurable loss supporting:
+      - "bce": Binary Cross-Entropy with logits only
+      - "dice": Soft Dice Loss only
+      - "focal": Focal Loss only
+      - "bce_dice": Weighted sum of BCE and Dice
+      - "focal_dice": Weighted sum of Focal and Dice
     """
+    VALID_LOSSES = ("bce", "dice", "focal", "bce_dice", "focal_dice")
+
     def __init__(self, loss_type="bce_dice", bce_weight=0.5, dice_weight=0.5, focal_gamma=2.0):
         super().__init__()
-        self.loss_type = loss_type
-        self.w1 = bce_weight
-        self.w2 = dice_weight
-        self.dice = DiceLoss()
-        if "focal" in loss_type:
+        self.loss_type = str(loss_type).strip().lower()
+        if self.loss_type not in self.VALID_LOSSES:
+            raise ValueError(
+                f"Unsupported loss_type '{loss_type}'. Expected one of {self.VALID_LOSSES}."
+            )
+
+        self.w1 = float(bce_weight)
+        self.w2 = float(dice_weight)
+        self.dice = DiceLoss() if "dice" in self.loss_type else None
+
+        if self.loss_type in ("focal", "focal_dice"):
             self.base_loss = FocalLoss(gamma=focal_gamma)
-        else:
+        elif self.loss_type in ("bce", "bce_dice"):
             self.base_loss = nn.BCEWithLogitsLoss()
+        else:
+            self.base_loss = None
 
     def forward(self, logits, targets):
-        l_base = self.base_loss(logits, targets)
-        l_dice = self.dice(logits, targets)
-        return self.w1 * l_base + self.w2 * l_dice
+        if self.loss_type == "bce":
+            return self.base_loss(logits, targets)
+        if self.loss_type == "focal":
+            return self.base_loss(logits, targets)
+        if self.loss_type == "dice":
+            return self.dice(logits, targets)
+        return self.w1 * self.base_loss(logits, targets) + self.w2 * self.dice(logits, targets)
