@@ -8,12 +8,18 @@ project:
 data:
   raw_dir: "data/raw"
   processed_dir: "data/processed"
+  datasets: []                   # Optional list of dataset roots or {path, name, weight} dicts; falls back to [processed_dir]
   train_split: "data/processed/train"
   val_split: "data/processed/val"
   test_split: "data/processed/test"
   original_size: 1024
   patch_size: 256
   stride: 256
+  online_crop: false             # Enable when training directly on full-res (e.g. 1024x1024) images
+  crops_per_image: 8
+  change_crop_prob: 0.65
+  balanced_sampling: false
+  change_sample_ratio: 0.65
   num_workers: 4
   binary_threshold: 128  # Threshold for label binarization (0 or 255 -> 0 or 1)
 
@@ -22,10 +28,23 @@ augmentation:
   horizontal_flip_prob: 0.5
   vertical_flip_prob: 0.5
   random_rotate90_prob: 0.5
-  # Radiometric augmentations (Asynchronous, applied to T1 or T2 independently)
-  color_jitter_prob: 0.3
-  brightness_contrast_prob: 0.3
-  gaussian_noise_prob: 0.2
+  scale_crop_prob: 0.4
+  scale_range: [0.6, 1.0]
+  # Temporal augmentation (Swap T1 <-> T2; binary change mask is symmetric)
+  temporal_swap_prob: 0.5
+  # Domain-shift color augmentations (Synchronous across T1 and T2)
+  sync_hsv_prob: 0.4
+  sync_rgb_shift_prob: 0.25
+  # Radiometric augmentations (Asynchronous, applied to T1 and T2 independently)
+  color_jitter_prob: 0.4
+  brightness_contrast_prob: 0.4
+  gaussian_noise_prob: 0.25
+  gaussian_blur_prob: 0.2
+  jpeg_compression_prob: 0.25
+  random_shadow_prob: 0.2
+  # Asynchronous alignment / parallax jitter (T2 only)
+  async_shift_prob: 0.3
+  async_shift_px: 4
 
 model:
   type: "baseline_early_fusion"  # Options: baseline_early_fusion, siamese_unet
